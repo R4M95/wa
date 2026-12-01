@@ -1,4 +1,3 @@
-// file: index.js
 'use strict';
 
 const express = require('express');
@@ -29,18 +28,17 @@ if (!TELEGRAM_TOKEN) {
 }
 
 const OWNER_ID = 5846687574;
-const SUB_ADMINS = new Set([8264531154]);
 const MAX_USERS = 25;
+const DAILY_BROADCAST_LIMIT = 5;
 const PAGE_SIZE = 10;
-const ADMIN_PAGE_SIZE = 6;
+const ADMIN_PAGE_SIZE = 5;
 const BROADCAST_DELAY_MS = 18000;
 const TG_FILE_LIMIT = 20 * 1024 * 1024;
 
 const logger = pino({ level: 'silent' });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const isOwner = (id) => Number(id) === OWNER_ID;
-const isSubAdmin = (id) => SUB_ADMINS.has(Number(id));
-const isAdmin = (id) => isOwner(id) || (isSubAdmin(id) && !bannedUsers.has(Number(id)));
+const isAdmin = (id) => isOwner(id);
 
 process.on('unhandledRejection', (e) => console.error('[unhandledRejection]', e));
 process.on('uncaughtException', (e) => console.error('[uncaughtException]', e));
@@ -48,6 +46,14 @@ process.on('uncaughtException', (e) => console.error('[uncaughtException]', e));
 function safeTitle(str, len = 30) {
   const clean = String(str || 'Без названия').replace(/[\r\n\t\u200B-\u200D\uFEFF]+/g, ' ').trim();
   return Array.from(clean).slice(0, len).join('') || 'Группа';
+}
+
+function getTodayKey() {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
 }
 
 function downloadBuffer(url, redirects = 3) {
@@ -72,7 +78,7 @@ function downloadBuffer(url, redirects = 3) {
   });
 }
 
-// ==================== ХРАНИЛИЩЕ И СОСТОЯНИЕ ====================
+// ==================== ПОСТОЯННОЕ ХРАНИЛИЩЕ И МИГРАЦИЯ ====================
 const sessions = new Map();
 const bannedUsers = new Set();
 const usersMeta = new Map();
@@ -99,14 +105,157 @@ function writeJson(f, d) {
   }
 }
 
-readJson(BANNED_FILE, []).forEach((id) => bannedUsers.add(Number(id)));
-Object.entries(readJson(META_FILE, {})).forEach(([k, v]) => usersMeta.set(Number(k), v));
-
-const saveBanned = () => writeJson(BANNED_FILE, [...bannedUsers]);
-const saveUsersMeta = () => writeJson(META_FILE, Object.fromEntries(usersMeta));
-
 const getUserExclPath = (id) => path.join(__dirname, `excluded_${id}.json`);
 const getUserAuthDir = (id) => path.join(__dirname, `auth_info_${id}`);
+
+function normalizeUserRecord(id, raw = {}) {
+  const numId = Number(id);
+  const today = getTodayKey();
+  const hasExistingData = Boolean(
+    raw.status ||
+    raw.notifiedOwner ||
+    fs.existsSync(getUserAuthDir(numId)) ||
+    fs.existsSync(getUserExclPath(numId))
+  );
+
+  let status = raw.status;
+  if (!['pending', 'approved', 'rejected'].includes(status)) {
+    if (isOwner(numId)) status = 'approved';
+    else if (bannedUsers.has(numId)) status = 'approved';
+    else if (hasExistingData) status = 'approved';
+    else status = 'pending';
+  }
+  if (isOwner(numId)) status = 'approved';
+
+  const broadcastDate = String(raw.broadcastDate || today);
+  const broadcastCount = broadcastDate === today ? Math.max(0, Number(raw.broadcastCount) || 0) : 0;
+
+  return {
+    name: String(raw.name || ''),
+    username: String(raw.username || ''),
+    status,
+    joinRequestNotified: Boolean(raw.joinRequestNotified || raw.notifiedOwner || status !== 'pending'),
+    unlimitedBroadcasts: isOwner(numId) ? true : Boolean(raw.unlimitedBroadcasts),
+    broadcastDate: today,
+    broadcastCount
+  };
+}
+
+// Загрузка банов и безопасная миграция users_meta.json
+readJson(BANNED_FILE, []).forEach((id) => {
+  const numId = Number(id);
+  if (numId && !isOwner(numId)) bannedUsers.add(numId);
+});
+
+const rawMeta = readJson(META_FILE, {});
+Object.entries(rawMeta).forEach(([k, v]) => {
+  const numId = Number(k);
+  if (!numId) return;
+  usersMeta.set(numId, normalizeUserRecord(numId, v || {}));
+});
+
+// Подхватываем пользователей, у которых есть auth_info_*, но не было записи в users_meta.json
+try {
+  for (const f of fs.readdirSync(__dirname)) {
+    if (f.startsWith('auth_info_')) {
+      const id = Number(f.replace('auth_info_', ''));
+      if (id && !usersMeta.has(id)) {
+        usersMeta.set(id, normalizeUserRecord(id, { status: 'approved', joinRequestNotified: true }));
+      }
+    }
+  }
+} catch (_) {}
+
+// Забаненные пользователи также должны иметь запись в usersMeta для отображения в админке
+for (const bid of bannedUsers) {
+  if (!usersMeta.has(bid)) {
+    usersMeta.set(bid, normalizeUserRecord(bid, { status: 'approved', joinRequestNotified: true }));
+  }
+}
+
+const saveBanned = () => {
+  const arr = [...bannedUsers].filter((id) => !isOwner(id));
+  writeJson(BANNED_FILE, arr);
+};
+
+const saveUsersMeta = () => {
+  const obj = {};
+  for (const [id, rec] of usersMeta.entries()) {
+    obj[id] = {
+      name: rec.name || '',
+      username: rec.username || '',
+      status: isOwner(id) ? 'approved' : (rec.status || 'pending'),
+      joinRequestNotified: Boolean(rec.joinRequestNotified),
+      unlimitedBroadcasts: isOwner(id) ? true : Boolean(rec.unlimitedBroadcasts),
+      broadcastDate: rec.broadcastDate || getTodayKey(),
+      broadcastCount: Number(rec.broadcastCount) || 0
+    };
+  }
+  writeJson(META_FILE, obj);
+};
+
+saveBanned();
+saveUsersMeta();
+
+function getUserRecord(id, fallback = {}) {
+  const numId = Number(id);
+  if (!usersMeta.has(numId)) {
+    usersMeta.set(numId, normalizeUserRecord(numId, fallback));
+    saveUsersMeta();
+  }
+  const rec = usersMeta.get(numId);
+  const today = getTodayKey();
+  if (rec.broadcastDate !== today) {
+    rec.broadcastDate = today;
+    rec.broadcastCount = 0;
+    saveUsersMeta();
+  }
+  if (isOwner(numId)) {
+    rec.status = 'approved';
+    rec.unlimitedBroadcasts = true;
+  }
+  return rec;
+}
+
+function isUserBanned(id) {
+  const numId = Number(id);
+  if (isOwner(numId)) return false;
+  return bannedUsers.has(numId);
+}
+
+function isUserApproved(id) {
+  const numId = Number(id);
+  if (isOwner(numId)) return true;
+  if (isUserBanned(numId)) return false;
+  const rec = getUserRecord(numId);
+  return rec.status === 'approved';
+}
+
+function canUserBroadcast(id) {
+  const numId = Number(id);
+  if (isOwner(numId)) return { allowed: true, used: 0, limit: Infinity, unlimited: true };
+  const rec = getUserRecord(numId);
+  if (rec.unlimitedBroadcasts) {
+    return { allowed: true, used: rec.broadcastCount, limit: Infinity, unlimited: true };
+  }
+  const used = rec.broadcastCount;
+  return {
+    allowed: used < DAILY_BROADCAST_LIMIT,
+    used,
+    limit: DAILY_BROADCAST_LIMIT,
+    unlimited: false
+  };
+}
+
+function consumeBroadcastQuota(id) {
+  const numId = Number(id);
+  if (isOwner(numId)) return;
+  const rec = getUserRecord(numId);
+  if (rec.unlimitedBroadcasts) return;
+  rec.broadcastDate = getTodayKey();
+  rec.broadcastCount = (Number(rec.broadcastCount) || 0) + 1;
+  saveUsersMeta();
+}
 
 function loadExcluded(id, s) {
   const arr = readJson(getUserExclPath(id), []);
@@ -120,8 +269,8 @@ const findGroupByShort = (s, sid) => s.groupsCache.find((g) => shortId(g.id) ===
 // ==================== СЕССИИ ПОЛЬЗОВАТЕЛЕЙ ====================
 function getUserSession(chatId) {
   const id = Number(chatId);
+  const rec = getUserRecord(id);
   if (!sessions.has(id)) {
-    const meta = usersMeta.get(id) || {};
     const s = {
       sock: null,
       isConnected: false,
@@ -129,6 +278,7 @@ function getUserSession(chatId) {
       isConnecting: false,
       isStopped: false,
       isBroadcasting: false,
+      broadcastLock: false,
       stopBroadcast: false,
       pairingSent: false,
       pairAttempts: 0,
@@ -142,9 +292,8 @@ function getUserSession(chatId) {
       exclState: { mode: 'm', onlyExcl: false, query: '', page: 0, msgId: null },
       draft: { type: 'text', text: '', fileId: null },
       reconnectTimer: null,
-      name: meta.name || '',
-      username: meta.username || '',
-      notifiedOwner: Boolean(meta.notifiedOwner)
+      name: rec.name || '',
+      username: rec.username || ''
     };
     loadExcluded(id, s);
     sessions.set(id, s);
@@ -152,24 +301,29 @@ function getUserSession(chatId) {
   return sessions.get(id);
 }
 
-function updateUserInfo(msg) {
-  if (!msg?.from) return;
-  const id = Number(msg.chat.id);
-  const s = getUserSession(id);
-  const name = `${msg.from.first_name || ''} ${msg.from.last_name || ''}`.trim() || 'Без имени';
-  const username = msg.from.username ? `@${msg.from.username}` : '';
-  if (s.name !== name || s.username !== username) {
-    s.name = name;
-    s.username = username;
-    usersMeta.set(id, { name, username, notifiedOwner: s.notifiedOwner });
+function updateUserInfo(fromOrMsg) {
+  const from = fromOrMsg?.from || fromOrMsg;
+  if (!from || !from.id) return null;
+  const id = Number(from.id);
+  const rec = getUserRecord(id);
+  const name = `${from.first_name || ''} ${from.last_name || ''}`.trim() || rec.name || 'Без имени';
+  const username = from.username ? `@${from.username}` : '';
+
+  if (rec.name !== name || rec.username !== username) {
+    rec.name = name;
+    rec.username = username;
     saveUsersMeta();
   }
+  const s = getUserSession(id);
+  s.name = name;
+  s.username = username;
+  return rec;
 }
 
 function countConnectedClients() {
   let c = 0;
   for (const [id, s] of sessions.entries()) {
-    if (!isOwner(id) && !isSubAdmin(id) && s.isConnected) c++;
+    if (!isOwner(id) && !isUserBanned(id) && s.isConnected) c++;
   }
   return c;
 }
@@ -211,6 +365,15 @@ const MENU_BUTTONS = new Set([
   'Выйти из ватсап', '👑 Админ-панель'
 ]);
 
+const LIMIT_EXCEEDED_TEXT =
+  `⛔ Вы достигли дневного лимита рассылок.\n\n` +
+  `Максимальное количество — 5 рассылок в сутки.\n\n` +
+  `Попробуйте снова завтра.`;
+
+const PENDING_APPROVAL_TEXT =
+  `⏳ Пожалуйста, подождите, пока администратор вас примет.\n\n` +
+  `Ваш запрос на вход отправлен. После одобрения вы получите доступ к боту.`;
+
 function getMainMenuKeyboard(chatId) {
   const kb = [
     [{ text: 'Войти в аккаунт' }, { text: 'Список групп' }],
@@ -224,7 +387,7 @@ function getMainMenuKeyboard(chatId) {
 }
 
 function getBroadcastMenuKeyboard(s) {
-  if (s && s.isBroadcasting) {
+  if (s && (s.isBroadcasting || s.broadcastLock)) {
     return { inline_keyboard: [[{ text: '🛑 Остановить рассылку', callback_data: 'b_stop' }]] };
   }
   return {
@@ -237,45 +400,76 @@ function getBroadcastMenuKeyboard(s) {
   };
 }
 
-function getVisibleUserIds(viewerId) {
-  const viewer = Number(viewerId);
-  const all = new Set([...sessions.keys(), ...bannedUsers, ...usersMeta.keys(), ...SUB_ADMINS]);
+function getVisibleUserIds() {
+  const all = new Set([...sessions.keys(), ...bannedUsers, ...usersMeta.keys()]);
   all.delete(OWNER_ID);
-  all.delete(viewer);
-  if (!isOwner(viewer)) SUB_ADMINS.forEach((id) => all.delete(id));
   return [...all].sort((a, b) => a - b);
 }
 
+function formatUserStatusBadge(id) {
+  const rec = getUserRecord(id);
+  if (isUserBanned(id)) return '🚫 БАН';
+  if (rec.status === 'pending') return '⏳ Ожидает';
+  if (rec.status === 'rejected') return '❌ Отклонён';
+  const s = sessions.get(id);
+  if (s?.isConnected) return `🟢 (${s.groupsCache.length} гр.)${s.isBroadcasting ? ' 📤' : ''}`;
+  return '🔴 Офф';
+}
+
 function buildAdminView(viewerId, page = 0) {
-  const ids = getVisibleUserIds(viewerId);
+  const ids = getVisibleUserIds();
   const pages = Math.max(1, Math.ceil(ids.length / ADMIN_PAGE_SIZE));
   const cur = Math.min(Math.max(0, page), pages - 1);
   const slice = ids.slice(cur * ADMIN_PAGE_SIZE, (cur + 1) * ADMIN_PAGE_SIZE);
   const vs = sessions.get(Number(viewerId));
 
-  let t = `👑 Панель (${isOwner(viewerId) ? 'Главный Создатель' : 'Админ'})\n`;
-  t += `Твой WA: ${vs?.isConnected ? `🟢 (${vs.groupsCache.length} гр.)` : '🔴'}\n`;
+  let t = `👑 Панель Главного Администратора\n`;
+  t += `Твой WA: ${vs?.isConnected ? `🟢 (${vs.groupsCache.length} гр.)` : '🔴'} | ♾ Без ограничений\n`;
   t += `Слоты клиентов: ${countConnectedClients()}/${MAX_USERS}\n`;
   t += `Пользователей: ${ids.length} | Стр. ${cur + 1}/${pages}\n\n`;
   if (!ids.length) t += 'Пользователей пока нет.';
 
   const rows = [];
   for (const id of slice) {
-    const s = sessions.get(id), m = usersMeta.get(id) || {};
-    const banned = bannedUsers.has(id), conn = Boolean(s?.isConnected);
-    const st = banned ? '🚫 БАН' : conn ? `🟢 (${s.groupsCache.length} гр.)${s.isBroadcasting ? ' 📤' : ''}` : '🔴 Офф';
-    t += `• ${isSubAdmin(id) ? '⭐️ ' : ''}${safeTitle(s?.name || m.name || 'Без имени', 18)} ${s?.username || m.username || ''} [${id}] — ${st}\n`;
+    const rec = getUserRecord(id);
+    const s = sessions.get(id);
+    const banned = isUserBanned(id);
+    const conn = Boolean(s?.isConnected);
+    const displayName = safeTitle(s?.name || rec.name || 'Без имени', 18);
+    const uname = s?.username || rec.username || '';
+    const st = formatUserStatusBadge(id);
+    const limitLabel = rec.unlimitedBroadcasts
+      ? '♾ Без ограничений'
+      : `📊 Лимит: ${rec.broadcastCount}/${DAILY_BROADCAST_LIMIT} рассылок в сутки`;
 
-    const name = safeTitle(s?.name || m.name || `ID:${id}`, 15);
-    rows.push([{ text: `${banned ? '🚫' : conn ? '🟢' : '🔴'} ${isSubAdmin(id) ? '⭐️ ' : ''}${name} (${id})`, callback_data: 'noop' }]);
-    const act = [];
-    if (banned) {
-      act.push({ text: '✅ Разбан', callback_data: `adm_unban:${id}:${cur}` });
-    } else {
-      act.push({ text: '🔨 Бан', callback_data: `adm_ban:${id}:${cur}` });
+    t += `• ${displayName} ${uname} [${id}]\n  Статус: ${st} | ${limitLabel}\n`;
+
+    const btnIcon = banned ? '🚫' : rec.status === 'pending' ? '⏳' : rec.status === 'rejected' ? '❌' : conn ? '🟢' : '🔴';
+    const btnName = safeTitle(s?.name || rec.name || `ID:${id}`, 16);
+    rows.push([{ text: `${btnIcon} ${btnName} (${id})`, callback_data: `adm_card:${id}:${cur}` }]);
+
+    const actRow1 = [];
+    if (rec.status === 'pending' || rec.status === 'rejected') {
+      actRow1.push({ text: '✅ Принять', callback_data: `adm_approve:${id}:${cur}` });
+      if (rec.status === 'pending') {
+        actRow1.push({ text: '❌ Отклонить', callback_data: `adm_reject:${id}:${cur}` });
+      }
     }
-    act.push({ text: '🗑 Удалить', callback_data: `adm_del:${id}:${cur}` });
-    rows.push(act);
+    if (banned) {
+      actRow1.push({ text: '✅ Разбан', callback_data: `adm_unban:${id}:${cur}` });
+    } else {
+      actRow1.push({ text: '🔨 Бан', callback_data: `adm_ban:${id}:${cur}` });
+    }
+    rows.push(actRow1);
+
+    const actRow2 = [];
+    if (rec.unlimitedBroadcasts) {
+      actRow2.push({ text: '📊 Вернуть лимит (5/сут)', callback_data: `adm_lim_on:${id}:${cur}` });
+    } else {
+      actRow2.push({ text: '♾ СНЯТЬ ОГРАНИЧЕНИЯ', callback_data: `adm_lim_off:${id}:${cur}` });
+    }
+    actRow2.push({ text: '🗑 Удалить', callback_data: `adm_del:${id}:${cur}` });
+    rows.push(actRow2);
   }
 
   if (pages > 1) {
@@ -287,6 +481,54 @@ function buildAdminView(viewerId, page = 0) {
   }
   rows.push([{ text: '🔄 Обновить', callback_data: `adm_pg:${cur}` }]);
   return { text: t.slice(0, 4000), reply_markup: { inline_keyboard: rows } };
+}
+
+function buildUserCardView(tid, page = 0) {
+  const id = Number(tid);
+  const rec = getUserRecord(id);
+  const s = sessions.get(id);
+  const banned = isUserBanned(id);
+  const name = safeTitle(s?.name || rec.name || 'Без имени', 32);
+  const username = s?.username || rec.username || 'отсутствует';
+  const st = formatUserStatusBadge(id);
+  const limitText = rec.unlimitedBroadcasts
+    ? '♾ Без ограничений'
+    : `📊 Лимит: 5 рассылок в сутки (использовано сегодня: ${rec.broadcastCount}/${DAILY_BROADCAST_LIMIT})`;
+
+  const text =
+    `👤 Карточка пользователя\n\n` +
+    `Имя: ${name}\n` +
+    `Username: ${username}\n` +
+    `Telegram ID: ${id}\n` +
+    `Статус: ${st}\n` +
+    `${limitText}`;
+
+  const rows = [];
+  if (rec.status === 'pending' || rec.status === 'rejected') {
+    const apprRow = [{ text: '✅ ПРИНЯТЬ', callback_data: `adm_approve:${id}:${page}:card` }];
+    if (rec.status === 'pending') {
+      apprRow.push({ text: '❌ ОТКЛОНИТЬ', callback_data: `adm_reject:${id}:${page}:card` });
+    }
+    rows.push(apprRow);
+  }
+
+  if (rec.unlimitedBroadcasts) {
+    rows.push([{ text: '📊 Вернуть лимит (5/сут)', callback_data: `adm_lim_on:${id}:${page}:card` }]);
+  } else {
+    rows.push([{ text: '♾ СНЯТЬ ОГРАНИЧЕНИЯ', callback_data: `adm_lim_off:${id}:${page}:card` }]);
+  }
+
+  const modRow = [];
+  if (banned) {
+    modRow.push({ text: '✅ Разбан', callback_data: `adm_unban:${id}:${page}:card` });
+  } else {
+    modRow.push({ text: '🔨 Бан', callback_data: `adm_ban:${id}:${page}:card` });
+  }
+  modRow.push({ text: '🗑 Удалить', callback_data: `adm_del:${id}:${page}` });
+  rows.push(modRow);
+
+  rows.push([{ text: '🔙 Назад к списку', callback_data: `adm_pg:${page}` }]);
+  return { text, reply_markup: { inline_keyboard: rows } };
 }
 
 function buildSingleGroupKeyboard(s, page = 0) {
@@ -554,6 +796,8 @@ async function sendPairingCodeMessage(id, s, rawCode) {
 
 async function startWhatsAppSession(chatId, opts = {}) {
   const id = Number(chatId);
+  if (isUserBanned(id) || !isUserApproved(id)) return;
+
   const s = getUserSession(id);
   if (opts.reset) {
     destroySocket(s);
@@ -595,6 +839,10 @@ async function startWhatsAppSession(chatId, opts = {}) {
 
     sock.ev.on('connection.update', async (upd) => {
       if (s.isStopped || s.sock !== sock) return;
+      if (isUserBanned(id) || !isUserApproved(id)) {
+        destroySocket(s);
+        return;
+      }
       const { connection, lastDisconnect, qr } = upd;
 
       if (qr && !state.creds.registered) {
@@ -665,13 +913,13 @@ async function startWhatsAppSession(chatId, opts = {}) {
         const restart = code === DisconnectReason.restartRequired || code === 515;
         if (registered || restart) {
           s.reconnectTimer = setTimeout(() => {
-            if (!s.isStopped) startWhatsAppSession(id, { reset: false });
+            if (!s.isStopped && !isUserBanned(id) && isUserApproved(id)) startWhatsAppSession(id, { reset: false });
           }, code === 515 ? 1200 : 4000);
         } else if (s.pairingSent && s.pairAttempts < 3) {
           s.pairAttempts++;
           s.pairingSent = false;
           s.reconnectTimer = setTimeout(() => {
-            if (!s.isStopped) startWhatsAppSession(id, { reset: false });
+            if (!s.isStopped && !isUserBanned(id) && isUserApproved(id)) startWhatsAppSession(id, { reset: false });
           }, 3000);
         } else {
           destroySocket(s);
@@ -739,36 +987,43 @@ async function sendToGroup(s, jid, content) {
 }
 
 async function broadcastMessage(chatId, s, target) {
-  if (!s.sock || !s.isConnected) return bot.sendMessage(chatId, '❌ WhatsApp не подключен.').catch(() => {});
-  if (s.isBroadcasting) {
-    return bot.sendMessage(chatId, '⏳ Рассылка уже идёт!', {
+  const id = Number(chatId);
+  if (isUserBanned(id) || !isUserApproved(id)) return;
+  if (!s.sock || !s.isConnected) return bot.sendMessage(id, '❌ WhatsApp не подключен.').catch(() => {});
+
+  // Синхронная блокировка для защиты от одновременного запуска нескольких рассылок
+  if (s.broadcastLock || s.isBroadcasting) {
+    return bot.sendMessage(id, '⏳ Рассылка уже идёт!', {
       reply_markup: { inline_keyboard: [[{ text: '🛑 Остановить рассылку', callback_data: 'b_stop' }]] }
     }).catch(() => {});
   }
-
-  const draft = { ...s.draft };
-  if (draft.type === 'text' && (!draft.text || !draft.text.trim())) return bot.sendMessage(chatId, '⚠️ Пустой текст.').catch(() => {});
-  if ((draft.type === 'photo' || draft.type === 'video') && !draft.fileId) return bot.sendMessage(chatId, '⚠️ Файл не найден, отправьте его заново.').catch(() => {});
-
-  s.isBroadcasting = true;
-  s.stopBroadcast = false;
-  const stopKb = { inline_keyboard: [[{ text: '🛑 Остановить рассылку', callback_data: 'b_stop' }]] };
-  let ok = 0, fail = 0, closedCount = 0, aborted = '';
-  const reasons = new Map();
-  const failedNames = [];
-  let statusMsg = null;
+  s.broadcastLock = true;
 
   try {
+    // Проверка дневного лимита рассылок до запуска
+    const quota = canUserBroadcast(id);
+    if (!quota.allowed) {
+      return await bot.sendMessage(id, LIMIT_EXCEEDED_TEXT).catch(() => {});
+    }
+
+    const draft = { ...s.draft };
+    if (draft.type === 'text' && (!draft.text || !draft.text.trim())) {
+      return await bot.sendMessage(id, '⚠️ Пустой текст.').catch(() => {});
+    }
+    if ((draft.type === 'photo' || draft.type === 'video') && !draft.fileId) {
+      return await bot.sendMessage(id, '⚠️ Файл не найден, отправьте его заново.').catch(() => {});
+    }
+
     try { await refreshGroupsCache(s); } catch (_) {}
     let pool = s.groupsCache;
     if (target.mode === 'one') pool = pool.filter((g) => shortId(g.id) === target.sid);
     else pool = pool.filter((g) => !s.excludedGroups.has(String(g.id)));
 
-    if (!pool.length) return await bot.sendMessage(chatId, '⚠️ Нет групп для рассылки.').catch(() => {});
+    if (!pool.length) return await bot.sendMessage(id, '⚠️ Нет групп для рассылки.').catch(() => {});
 
     const closedGroups = pool.filter((g) => g.closed);
     let open = pool.filter((g) => !g.closed);
-    closedCount = closedGroups.length;
+    let closedCount = closedGroups.length;
 
     if (target.mode === 'rand') {
       for (let i = open.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [open[i], open[j]] = [open[j], open[i]]; }
@@ -776,13 +1031,9 @@ async function broadcastMessage(chatId, s, target) {
     }
     open.sort((a, b) => (b.size - a.size) || a.subject.localeCompare(b.subject, 'ru'));
 
-    if (!open.length) return await bot.sendMessage(chatId, `⚠️ Нет открытых для отправки групп: закрытых — ${closedCount}.`).catch(() => {});
-
-    statusMsg = await bot.sendMessage(
-      chatId,
-      `⏳ Начинаю рассылку: ${open.length} групп (сначала самые большие), закрытых пропущено: ${closedCount}.`,
-      { reply_markup: stopKb }
-    ).catch(() => null);
+    if (!open.length) {
+      return await bot.sendMessage(id, `⚠️ Нет открытых для отправки групп: закрытых — ${closedCount}.`).catch(() => {});
+    }
 
     let buf = null;
     if (draft.type === 'photo' || draft.type === 'video') {
@@ -791,16 +1042,37 @@ async function broadcastMessage(chatId, s, target) {
         buf = await downloadBuffer(link);
       } catch (e) {
         const big = /too big/i.test(String(e?.message));
-        await bot.sendMessage(chatId, big
+        await bot.sendMessage(id, big
           ? '❌ Файл больше 20 МБ — Telegram не даёт боту его скачать. Сожмите видео и отправьте заново.'
           : `❌ Не удалось скачать файл из Telegram: ${shortErr(e)}`).catch(() => {});
         return;
       }
     }
+
+    // Повторная атомарная проверка прямо перед стартом и списание квоты на успешно запущенную рассылку
+    const finalQuota = canUserBroadcast(id);
+    if (!finalQuota.allowed) {
+      return await bot.sendMessage(id, LIMIT_EXCEEDED_TEXT).catch(() => {});
+    }
+    consumeBroadcastQuota(id);
+
+    s.isBroadcasting = true;
+    s.stopBroadcast = false;
+    const stopKb = { inline_keyboard: [[{ text: '🛑 Остановить рассылку', callback_data: 'b_stop' }]] };
+    let ok = 0, fail = 0, aborted = '';
+    const reasons = new Map();
+    const failedNames = [];
+
+    const statusMsg = await bot.sendMessage(
+      id,
+      `⏳ Начинаю рассылку: ${open.length} групп (сначала самые большие), закрытых пропущено: ${closedCount}.`,
+      { reply_markup: stopKb }
+    ).catch(() => null);
+
     const content = buildWaContent(draft, buf);
 
     for (let i = 0; i < open.length; i++) {
-      if (s.stopBroadcast) break;
+      if (s.stopBroadcast || isUserBanned(id)) break;
       const g = open[i];
       try {
         await sendToGroup(s, g.id, content);
@@ -822,16 +1094,21 @@ async function broadcastMessage(chatId, s, target) {
       if (statusMsg) {
         bot.editMessageText(
           `📤 Рассылка: ${i + 1} из ${open.length}\n✅ Отправлено: ${ok} | ❌ Ошибок: ${fail}\n🔒 Закрытых пропущено: ${closedCount}\n➡️ Последняя: ${safeTitle(g.subject, 30)} (${g.size} уч.)`,
-          { chat_id: chatId, message_id: statusMsg.message_id, reply_markup: stopKb }
+          { chat_id: id, message_id: statusMsg.message_id, reply_markup: stopKb }
         ).catch(() => {});
       }
-      if (i < open.length - 1 && !s.stopBroadcast) {
+      if (i < open.length - 1 && !s.stopBroadcast && !isUserBanned(id)) {
         await interruptibleSleep(s, BROADCAST_DELAY_MS + Math.floor(Math.random() * 2000));
       }
     }
 
+    const updatedQuota = canUserBroadcast(id);
+    const quotaFooter = updatedQuota.unlimited
+      ? `\n\n♾ Лимит рассылок: без ограничений`
+      : `\n\n📊 Рассылок сегодня: ${updatedQuota.used} из ${updatedQuota.limit}`;
+
     const head = aborted ? `⚠️ Рассылка прервана: ${aborted}` : s.stopBroadcast ? '🛑 Рассылка остановлена!' : '✅ Рассылка завершена!';
-    let res = `${head}\n\n📤 Отправлено: ${ok} из ${open.length}\n🔒 Пропущено закрытых: ${closedCount}\n❌ Ошибок: ${fail}`;
+    let res = `${head}\n\n📤 Отправлено: ${ok} из ${open.length}\n🔒 Пропущено закрытых: ${closedCount}\n❌ Ошибок: ${fail}${quotaFooter}`;
     if (reasons.size) {
       res += `\n\nПричины ошибок:\n` + [...reasons.entries()].sort((a, b) => b[1] - a[1]).slice(0, 5).map(([r, c]) => `• ${r} — ${c}`).join('\n');
     }
@@ -840,13 +1117,14 @@ async function broadcastMessage(chatId, s, target) {
     }
     res = res.slice(0, 4000);
     if (statusMsg) {
-      await bot.editMessageText(res, { chat_id: chatId, message_id: statusMsg.message_id }).catch(() => bot.sendMessage(chatId, res).catch(() => {}));
+      await bot.editMessageText(res, { chat_id: id, message_id: statusMsg.message_id }).catch(() => bot.sendMessage(id, res).catch(() => {}));
     } else {
-      await bot.sendMessage(chatId, res).catch(() => {});
+      await bot.sendMessage(id, res).catch(() => {});
     }
   } finally {
     s.isBroadcasting = false;
     s.stopBroadcast = false;
+    s.broadcastLock = false;
   }
 }
 
@@ -859,30 +1137,85 @@ async function sendDraftPreview(chatId, s, msgId = null) {
   return bot.sendMessage(chatId, txt, { reply_markup: getBroadcastMenuKeyboard(s) }).catch(() => {});
 }
 
-// ==================== TELEGRAM HANDLERS ====================
-bot.onText(/^\/start/, async (msg) => {
-  const id = Number(msg.chat.id);
-  updateUserInfo(msg);
-  if (bannedUsers.has(id) && !isOwner(id)) return bot.sendMessage(id, '⛔ Доступ закрыт.').catch(() => {});
+// ==================== СИСТЕМА ПОДТВЕРЖДЕНИЯ ВХОДА ====================
+async function sendJoinRequestToOwner(id, rec) {
+  const displayName = rec.name || 'Без имени';
+  const usernameLine = rec.username ? rec.username : 'не указан';
+  const notifyText =
+    `🔔 НОВЫЙ ЗАПРОС НА ВХОД\n\n` +
+    `👤 Имя: ${displayName}\n` +
+    `📱 Username: ${usernameLine}\n` +
+    `🆔 Telegram ID: ${id}\n\n` +
+    `Разрешить этому человеку войти в бота?`;
+
+  await bot.sendMessage(OWNER_ID, notifyText, {
+    reply_markup: {
+      inline_keyboard: [[
+        { text: '✅ ПРИНЯТЬ', callback_data: `join_approve:${id}` },
+        { text: '❌ ОТКЛОНИТЬ', callback_data: `join_reject:${id}` }
+      ]]
+    }
+  }).catch((e) => console.error('sendJoinRequestToOwner', e.message));
+}
+
+async function sendMainPanel(id) {
   const s = getUserSession(id);
   s.step = 'IDLE';
   await ensureGroupsLoaded(id, s);
 
-  if (!isOwner(id) && !s.notifiedOwner) {
-    s.notifiedOwner = true;
-    usersMeta.set(id, { name: s.name, username: s.username, notifiedOwner: true });
-    saveUsersMeta();
-    bot.sendMessage(OWNER_ID, `🔔 Новый участник вошел в бота: ${s.name} ${s.username} [${id}]`).catch(() => {});
-  }
+  const quota = canUserBroadcast(id);
+  const limitInfo = quota.unlimited
+    ? '♾ Без ограничений'
+    : `${quota.used}/${quota.limit} в сутки`;
 
   const t =
     `👋 Панель управления WhatsApp\n\n` +
     `Статус WA: ${s.isConnected ? '🟢 Подключен' : '🔴 Не подключен'}\n` +
     `Групп: ${s.groupsCache.length} | Искл: ${s.excludedGroups.size}\n` +
+    `Рассылки сегодня: ${limitInfo}\n` +
     `Слоты: ${Math.max(0, MAX_USERS - countConnectedClients())}/${MAX_USERS}\n\n` +
     `Отправьте текст, фото или видео (с подписью) для рассылки:`;
 
   await bot.sendMessage(id, t, getMainMenuKeyboard(id)).catch(() => {});
+}
+
+async function checkAccessAndGate(msg) {
+  const id = Number(msg.chat.id);
+  const rec = updateUserInfo(msg) || getUserRecord(id);
+
+  if (isOwner(id)) return true;
+
+  if (isUserBanned(id)) {
+    await bot.sendMessage(id, '⛔ Доступ закрыт.').catch(() => {});
+    return false;
+  }
+
+  if (rec.status === 'approved') return true;
+
+  if (rec.status === 'rejected') {
+    await bot.sendMessage(id, '⛔ Ваш запрос на доступ отклонён администратором.').catch(() => {});
+    return false;
+  }
+
+  // Статус pending
+  await bot.sendMessage(id, PENDING_APPROVAL_TEXT).catch(() => {});
+  if (!rec.joinRequestNotified) {
+    rec.joinRequestNotified = true;
+    saveUsersMeta();
+    await sendJoinRequestToOwner(id, rec);
+  }
+  return false;
+}
+
+// ==================== TELEGRAM HANDLERS ====================
+bot.onText(/^\/start/, async (msg) => {
+  try {
+    const id = Number(msg.chat.id);
+    if (!(await checkAccessAndGate(msg))) return;
+    await sendMainPanel(id);
+  } catch (e) {
+    console.error('/start handler', e);
+  }
 });
 
 bot.on('message', async (msg) => {
@@ -890,8 +1223,8 @@ bot.on('message', async (msg) => {
     const id = Number(msg.chat.id);
     const text = msg.text ? msg.text.trim() : '';
     if (text.startsWith('/start')) return;
-    updateUserInfo(msg);
-    if (bannedUsers.has(id) && !isOwner(id)) return bot.sendMessage(id, '⛔ Доступ закрыт.').catch(() => {});
+
+    if (!(await checkAccessAndGate(msg))) return;
 
     const s = getUserSession(id);
     if (MENU_BUTTONS.has(text)) s.step = 'IDLE';
@@ -1033,7 +1366,71 @@ bot.on('callback_query', async (q) => {
     const data = q.data || '';
     const ack = (opts) => bot.answerCallbackQuery(q.id, opts).catch(() => {});
 
-    if (bannedUsers.has(id) && !isOwner(id)) return ack({ text: 'Доступ закрыт.', show_alert: true });
+    if (q.from && Number(q.from.id) === id) {
+      updateUserInfo(q.from);
+    }
+
+    // --- Обработка подтверждения входа новых пользователей (только старший админ) ---
+    if (data.startsWith('join_approve:') || data.startsWith('join_reject:')) {
+      if (!isOwner(id)) return ack({ text: '⛔ Нет прав!', show_alert: true });
+      const [action, tidStr] = data.split(':');
+      const tid = Number(tidStr);
+      if (!tid || isOwner(tid)) return ack({ text: 'Некорректный ID', show_alert: true });
+
+      const rec = getUserRecord(tid);
+      const displayName = rec.name || 'Без имени';
+      const usernameLine = rec.username ? rec.username : 'не указан';
+
+      if (action === 'join_approve') {
+        rec.status = 'approved';
+        rec.joinRequestNotified = true;
+        saveUsersMeta();
+
+        await ack({ text: '✅ Пользователь принят' });
+        await bot.editMessageText(
+          `✅ ЗАПРОС ПРИНЯТ\n\n` +
+          `👤 Имя: ${displayName}\n` +
+          `📱 Username: ${usernameLine}\n` +
+          `🆔 Telegram ID: ${tid}`,
+          { chat_id: id, message_id: msgId }
+        ).catch(() => {});
+
+        await bot.sendMessage(
+          tid,
+          `✅ ВАШ ЗАПРОС ОДОБРЕН!\n\nДобро пожаловать! Теперь вам доступен бот.`,
+          getMainMenuKeyboard(tid)
+        ).catch(() => {});
+        return;
+      }
+
+      if (action === 'join_reject') {
+        rec.status = 'rejected';
+        rec.joinRequestNotified = true;
+        saveUsersMeta();
+
+        await ack({ text: '❌ Запрос отклонён' });
+        await bot.editMessageText(
+          `❌ ЗАПРОС ОТКЛОНЁН\n\n` +
+          `👤 Имя: ${displayName}\n` +
+          `📱 Username: ${usernameLine}\n` +
+          `🆔 Telegram ID: ${tid}`,
+          { chat_id: id, message_id: msgId }
+        ).catch(() => {});
+
+        await bot.sendMessage(tid, '❌ Ваш запрос на вход отклонён администратором.').catch(() => {});
+        return;
+      }
+    }
+
+    // Обязательная проверка бана и статуса одобрения при каждом нажатии кнопки
+    if (!isOwner(id)) {
+      if (isUserBanned(id)) {
+        return ack({ text: '⛔ Доступ закрыт.', show_alert: true });
+      }
+      if (!isUserApproved(id)) {
+        return ack({ text: '⏳ Ожидайте одобрения администратора.', show_alert: true });
+      }
+    }
 
     const s = getUserSession(id);
     if (data === 'noop') return ack();
@@ -1065,21 +1462,73 @@ bot.on('callback_query', async (q) => {
     // --- Админ-панель ---
     if (data.startsWith('adm_')) {
       if (!isAdmin(id)) return ack({ text: '⛔ Нет прав!', show_alert: true });
-      const show = (page) => {
+
+      const showList = (page) => {
         const v = buildAdminView(id, page);
         return bot.editMessageText(v.text, { chat_id: id, message_id: msgId, reply_markup: v.reply_markup }).catch(() => {});
       };
+      const showCard = (tid, page) => {
+        const v = buildUserCardView(tid, page);
+        return bot.editMessageText(v.text, { chat_id: id, message_id: msgId, reply_markup: v.reply_markup }).catch(() => {});
+      };
+
       if (data.startsWith('adm_pg:')) {
         await ack();
-        return show(parseInt(data.split(':')[1], 10) || 0);
+        return showList(parseInt(data.split(':')[1], 10) || 0);
       }
-      const [act, tidStr, pageStr] = data.split(':');
+
+      const [act, tidStr, pageStr, viewMode] = data.split(':');
       const tid = Number(tidStr);
       const page = parseInt(pageStr, 10) || 0;
-      if (!tid || tid === id || isOwner(tid) || (!isOwner(id) && isSubAdmin(tid))) {
+      if (!tid || tid === id || isOwner(tid)) {
         return ack({ text: '⛔ Нет прав!', show_alert: true });
       }
+
+      if (act === 'adm_card') {
+        await ack();
+        return showCard(tid, page);
+      }
+
       const ts = sessions.get(tid);
+      const rec = getUserRecord(tid);
+
+      if (act === 'adm_approve') {
+        rec.status = 'approved';
+        rec.joinRequestNotified = true;
+        saveUsersMeta();
+        bot.sendMessage(
+          tid,
+          `✅ ВАШ ЗАПРОС ОДОБРЕН!\n\nДобро пожаловать! Теперь вам доступен бот.`,
+          getMainMenuKeyboard(tid)
+        ).catch(() => {});
+        await ack({ text: '✅ Пользователь принят' });
+        return viewMode === 'card' ? showCard(tid, page) : showList(page);
+      }
+
+      if (act === 'adm_reject') {
+        rec.status = 'rejected';
+        rec.joinRequestNotified = true;
+        saveUsersMeta();
+        bot.sendMessage(tid, '❌ Ваш запрос на вход отклонён администратором.').catch(() => {});
+        await ack({ text: '❌ Пользователь отклонён' });
+        return viewMode === 'card' ? showCard(tid, page) : showList(page);
+      }
+
+      if (act === 'adm_lim_off') {
+        rec.unlimitedBroadcasts = true;
+        saveUsersMeta();
+        bot.sendMessage(tid, '♾ Администратор снял для вас суточный лимит рассылок!').catch(() => {});
+        await ack({ text: '♾ Ограничения сняты' });
+        return viewMode === 'card' ? showCard(tid, page) : showList(page);
+      }
+
+      if (act === 'adm_lim_on') {
+        rec.unlimitedBroadcasts = false;
+        saveUsersMeta();
+        bot.sendMessage(tid, '📊 Для вас установлен стандартный лимит: 5 рассылок в сутки.').catch(() => {});
+        await ack({ text: '📊 Стандартный лимит возвращён' });
+        return viewMode === 'card' ? showCard(tid, page) : showList(page);
+      }
 
       if (act === 'adm_ban' || act === 'adm_del') {
         if (ts) {
@@ -1091,15 +1540,40 @@ bot.on('callback_query', async (q) => {
         }
         clearUserAuthFolder(tid);
       }
-      if (act === 'adm_ban') { bannedUsers.add(tid); saveBanned(); bot.sendMessage(tid, '⛔ Доступ закрыт.').catch(() => {}); }
-      if (act === 'adm_unban') { bannedUsers.delete(tid); saveBanned(); bot.sendMessage(tid, '✅ Доступ открыт! /start').catch(() => {}); }
-      if (act === 'adm_del') {
-        sessions.delete(tid); bannedUsers.delete(tid); usersMeta.delete(tid);
-        saveBanned(); saveUsersMeta();
-        try { fs.rmSync(getUserExclPath(tid), { force: true }); } catch (_) {}
+
+      if (act === 'adm_ban') {
+        bannedUsers.add(tid);
+        saveBanned();
+        bot.sendMessage(tid, '⛔ Доступ закрыт.').catch(() => {});
+        await ack({ text: '🔨 Пользователь заблокирован' });
+        return viewMode === 'card' ? showCard(tid, page) : showList(page);
       }
+
+      if (act === 'adm_unban') {
+        bannedUsers.delete(tid);
+        saveBanned();
+        if (rec.status === 'approved') {
+          bot.sendMessage(tid, '✅ Доступ открыт! Нажмите /start', getMainMenuKeyboard(tid)).catch(() => {});
+        } else {
+          bot.sendMessage(tid, '✅ Блокировка снята! Нажмите /start').catch(() => {});
+        }
+        await ack({ text: '✅ Пользователь разблокирован' });
+        return viewMode === 'card' ? showCard(tid, page) : showList(page);
+      }
+
+      if (act === 'adm_del') {
+        sessions.delete(tid);
+        bannedUsers.delete(tid);
+        usersMeta.delete(tid);
+        saveBanned();
+        saveUsersMeta();
+        try { fs.rmSync(getUserExclPath(tid), { force: true }); } catch (_) {}
+        await ack({ text: '🗑 Пользователь удалён' });
+        return showList(page);
+      }
+
       await ack({ text: 'Готово' });
-      return show(page);
+      return showList(page);
     }
 
     if (data === 'force_qr') {
@@ -1124,14 +1598,29 @@ bot.on('callback_query', async (q) => {
     if (data.startsWith('send_one:')) {
       const sid = data.slice('send_one:'.length);
       if (!findGroupByShort(s, sid)) return ack({ text: 'Группа не найдена, обновите список', show_alert: true });
+      const quota = canUserBroadcast(id);
+      if (!quota.allowed) {
+        await ack({ text: '⛔ Достигнут дневной лимит (5/сут)', show_alert: true });
+        return bot.sendMessage(id, LIMIT_EXCEEDED_TEXT).catch(() => {});
+      }
       await ack();
       return broadcastMessage(id, s, { mode: 'one', sid });
     }
     if (data === 'b_rand10') {
+      const quota = canUserBroadcast(id);
+      if (!quota.allowed) {
+        await ack({ text: '⛔ Достигнут дневной лимит (5/сут)', show_alert: true });
+        return bot.sendMessage(id, LIMIT_EXCEEDED_TEXT).catch(() => {});
+      }
       await ack();
       return broadcastMessage(id, s, { mode: 'rand', n: 10 });
     }
     if (data === 'b_all') {
+      const quota = canUserBroadcast(id);
+      if (!quota.allowed) {
+        await ack({ text: '⛔ Достигнут дневной лимит (5/сут)', show_alert: true });
+        return bot.sendMessage(id, LIMIT_EXCEEDED_TEXT).catch(() => {});
+      }
       await ack();
       return broadcastMessage(id, s, { mode: 'all' });
     }
@@ -1195,13 +1684,15 @@ bot.on('callback_query', async (q) => {
       if (!f.startsWith('auth_info_')) continue;
       const id = Number(f.replace('auth_info_', ''));
       const cf = path.join(__dirname, f, 'creds.json');
-      if (id && (!bannedUsers.has(id) || isOwner(id)) && fs.existsSync(cf)) {
+      if (id && !isUserBanned(id) && isUserApproved(id) && fs.existsSync(cf)) {
         try {
           if (JSON.parse(fs.readFileSync(cf, 'utf-8'))?.registered) {
             startWhatsAppSession(id, { reset: false });
             await sleep(1500);
           } else clearUserAuthFolder(id);
         } catch (_) { clearUserAuthFolder(id); }
+      } else if (id && isUserBanned(id)) {
+        clearUserAuthFolder(id);
       }
     }
   } catch (e) { console.error('restore sessions', e.message); }
