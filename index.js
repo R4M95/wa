@@ -9,6 +9,7 @@ const fs = require('fs');
 const path = require('path');
 const https = require('https');
 const http = require('http');
+const zlib = require('zlib');
 
 const makeWASocket = baileys.default?.default || baileys.default || baileys;
 const {
@@ -71,6 +72,96 @@ function formatDateTimeRu(date = new Date()) {
   } catch (_) {
     return date.toISOString().replace('T', ' ').slice(0, 16);
   }
+}
+
+// ==================== ВСТРОЕННЫЙ ГЕНЕРАТОР ZIP-АРХИВОВ ====================
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) {
+      c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function calcCrc32(buf) {
+  let crc = 0xFFFFFFFF;
+  for (let i = 0; i < buf.length; i++) {
+    crc = CRC32_TABLE[(crc ^ buf[i]) & 0xFF] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xFFFFFFFF) >>> 0;
+}
+
+function createZipBuffer(files) {
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+
+  const now = new Date();
+  const dosTime = ((now.getHours() & 0x1F) << 11) | ((now.getMinutes() & 0x3F) << 5) | ((Math.floor(now.getSeconds() / 2)) & 0x1F);
+  const dosDate = (((Math.max(1980, now.getFullYear()) - 1980) & 0x7F) << 9) | (((now.getMonth() + 1) & 0x0F) << 5) | (now.getDate() & 0x1F);
+
+  for (const file of files) {
+    const nameBuf = Buffer.from(String(file.name), 'utf-8');
+    const rawBuf = Buffer.isBuffer(file.content) ? file.content : Buffer.from(String(file.content), 'utf-8');
+    const compBuf = zlib.deflateRawSync(rawBuf);
+    const crc = calcCrc32(rawBuf);
+
+    // Local file header (30 bytes + name)
+    const lfh = Buffer.alloc(30);
+    lfh.writeUInt32LE(0x04034B50, 0); // signature
+    lfh.writeUInt16LE(20, 4);         // version needed
+    lfh.writeUInt16LE(0x0800, 6);     // UTF-8 filename flag
+    lfh.writeUInt16LE(8, 8);          // deflate compression
+    lfh.writeUInt16LE(dosTime, 10);
+    lfh.writeUInt16LE(dosDate, 12);
+    lfh.writeUInt32LE(crc, 14);
+    lfh.writeUInt32LE(compBuf.length, 18);
+    lfh.writeUInt32LE(rawBuf.length, 22);
+    lfh.writeUInt16LE(nameBuf.length, 26);
+    lfh.writeUInt16LE(0, 28);
+
+    localParts.push(lfh, nameBuf, compBuf);
+
+    // Central directory header (46 bytes + name)
+    const cdh = Buffer.alloc(46);
+    cdh.writeUInt32LE(0x02014B50, 0); // signature
+    cdh.writeUInt16LE(20, 4);         // version made by
+    cdh.writeUInt16LE(20, 6);         // version needed
+    cdh.writeUInt16LE(0x0800, 8);     // UTF-8 filename flag
+    cdh.writeUInt16LE(8, 10);         // deflate compression
+    cdh.writeUInt16LE(dosTime, 12);
+    cdh.writeUInt16LE(dosDate, 14);
+    cdh.writeUInt32LE(crc, 16);
+    cdh.writeUInt32LE(compBuf.length, 20);
+    cdh.writeUInt32LE(rawBuf.length, 24);
+    cdh.writeUInt16LE(nameBuf.length, 28);
+    cdh.writeUInt16LE(0, 30);
+    cdh.writeUInt16LE(0, 32);
+    cdh.writeUInt16LE(0, 34);
+    cdh.writeUInt16LE(0, 36);
+    cdh.writeUInt32LE(0, 38);
+    cdh.writeUInt32LE(offset, 42);
+
+    centralParts.push(cdh, nameBuf);
+    offset += lfh.length + nameBuf.length + compBuf.length;
+  }
+
+  const centralSize = centralParts.reduce((acc, b) => acc + b.length, 0);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054B50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(files.length, 8);
+  eocd.writeUInt16LE(files.length, 10);
+  eocd.writeUInt32LE(centralSize, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+
+  return Buffer.concat([...localParts, ...centralParts, eocd]);
 }
 
 function downloadBuffer(url, redirects = 3) {
@@ -213,22 +304,25 @@ const saveBroadcastHistory = () => {
 saveBanned();
 saveUsersMeta();
 
-function recordUserBroadcast(id, entry) {
+function createUserBroadcastEntry(id, entry) {
   const numId = Number(id);
   const list = broadcastHistory.get(numId) || [];
-  list.unshift({
+  const item = {
     id: Date.now(),
     createdAt: formatDateTimeRu(new Date()),
-    modeLabel: String(entry.modeLabel || 'Рассылка'),
     groupsCount: Number(entry.groupsCount) || 0,
+    sentCount: 0,
+    sentGroups: [],
     type: String(entry.type || 'text'),
     isGif: Boolean(entry.isGif),
     isDoc: Boolean(entry.isDoc),
     text: String(entry.text || ''),
     fileId: entry.fileId || null
-  });
+  };
+  list.unshift(item);
   broadcastHistory.set(numId, list.slice(0, MAX_HISTORY_PER_USER));
   saveBroadcastHistory();
+  return item;
 }
 
 function getUserBroadcastHistory(id) {
@@ -471,10 +565,9 @@ function buildAdminView(viewerId, page = 0) {
     const btnName = safeTitle(s?.name || rec.name || `ID:${id}`, 16);
     rows.push([{ text: `${btnIcon} ${btnName} (${id})`, callback_data: `adm_card:${id}:${cur}` }]);
 
-    const actRow1 = [
+    rows.push([
       { text: `🔍 Проверка рассылки (${histCount})`, callback_data: `adm_check:${id}:${cur}:0` }
-    ];
-    rows.push(actRow1);
+    ]);
 
     const actRow2 = [];
     if (rec.unlimitedBroadcasts) {
@@ -547,6 +640,48 @@ function buildUserCardView(tid, page = 0) {
   return { text, reply_markup: { inline_keyboard: rows } };
 }
 
+function buildLinksTxtForItem(item, userLabel, num) {
+  const sentGroups = Array.isArray(item.sentGroups) ? item.sentGroups : null;
+  const sentNum = sentGroups ? sentGroups.length : (typeof item.sentCount === 'number' ? item.sentCount : (Number(item.groupsCount) || 0));
+
+  const lines = [
+    `Пользователь: ${userLabel}`,
+    `Время: ${item.createdAt}`,
+    `В группы: ${sentNum}`,
+    `==================================================`,
+    ``
+  ];
+
+  if (!sentGroups) {
+    lines.push('Ссылки для этой рассылки не сохранены (рассылка выполнена до обновления).');
+    return lines.join('\n');
+  }
+
+  if (!sentGroups.length) {
+    lines.push('Сообщения не были доставлены ни в одну группу (0 отправлено).');
+    return lines.join('\n');
+  }
+
+  const pureLinks = [];
+  for (let i = 0; i < sentGroups.length; i++) {
+    const g = sentGroups[i];
+    const title = g.subject || 'Группа';
+    const link = g.link ? g.link : `Ссылка недоступна (нужны права админа в группе) | JID: ${g.id}`;
+    lines.push(`${i + 1}. ${title}`);
+    lines.push(`Ссылка: ${link}`);
+    lines.push(`--------------------------------------------------`);
+    if (g.link) pureLinks.push(g.link);
+  }
+
+  if (pureLinks.length) {
+    lines.push('');
+    lines.push('Только ссылки:');
+    lines.push(...pureLinks);
+  }
+
+  return lines.join('\n');
+}
+
 async function sendUserBroadcastHistoryToAdmin(adminId, tid, adminPage = 0, offset = 0, statusMsgId = null) {
   const id = Number(tid);
   const rec = getUserRecord(id);
@@ -556,54 +691,54 @@ async function sendUserBroadcastHistoryToAdmin(adminId, tid, adminPage = 0, offs
   const userLabel = `${name}${username ? ` (${username})` : ''} [${id}]`;
 
   const history = getUserBroadcastHistory(id);
+  const startIdx = Math.max(0, Number(offset) || 0);
+
   if (!history.length) {
-    const emptyText =
-      `🔍 Проверка рассылки\n\n` +
-      `👤 Пользователь: ${userLabel}\n\n` +
-      `📭 Пользователь ещё не запускал рассылки.`;
     const emptyKb = {
       inline_keyboard: [
-        [{ text: '👤 В карточку пользователя', callback_data: `adm_card:${id}:${adminPage}` }],
-        [{ text: '🔙 В админ-панель', callback_data: `adm_pg:${adminPage}` }]
+        [{ text: '🔙 Назад', callback_data: `adm_pg:${adminPage}` }]
       ]
     };
     if (statusMsgId) {
-      return bot.editMessageText(emptyText, { chat_id: adminId, message_id: statusMsgId, reply_markup: emptyKb }).catch(() => {});
+      return bot.editMessageText('📭 Рассылок пока нет.', {
+        chat_id: adminId,
+        message_id: statusMsgId,
+        reply_markup: emptyKb
+      }).catch(() => {});
     }
-    return bot.sendMessage(adminId, emptyText, { reply_markup: emptyKb }).catch(() => {});
+    return bot.sendMessage(adminId, '📭 Рассылок пока нет.', { reply_markup: emptyKb }).catch(() => {});
   }
-
-  const startIdx = Math.max(0, Number(offset) || 0);
-  const slice = history.slice(startIdx, startIdx + CHECK_PAGE_SIZE);
-  const endIdx = startIdx + slice.length;
-
-  const headerText =
-    `🔍 Проверка рассылок пользователя\n` +
-    `👤 ${userLabel}\n` +
-    `📊 Показаны рассылки ${startIdx + 1}–${endIdx} из ${history.length}:`;
 
   if (statusMsgId) {
-    await bot.editMessageText(headerText, { chat_id: adminId, message_id: statusMsgId }).catch(() => {});
-  } else {
-    await bot.sendMessage(adminId, headerText).catch(() => {});
+    if (startIdx === 0) {
+      await bot.deleteMessage(adminId, statusMsgId).catch(() => {});
+    } else {
+      await bot.editMessageReplyMarkup({ inline_keyboard: [] }, { chat_id: adminId, message_id: statusMsgId }).catch(() => {});
+    }
   }
+
+  const slice = history.slice(startIdx, startIdx + CHECK_PAGE_SIZE);
+  const endIdx = startIdx + slice.length;
+  const zipFiles = [];
 
   for (let i = 0; i < slice.length; i++) {
     const item = slice[i];
     const num = startIdx + i + 1;
-    const metaHeader =
-      `📨 Рассылка #${num}\n` +
-      `👤 Пользователь: ${userLabel}\n` +
-      `🕒 Время: ${item.createdAt}\n` +
-      `📌 Режим: ${item.modeLabel}\n` +
-      `👥 Групп к отправке: ${item.groupsCount}`;
+    const sentNum = Array.isArray(item.sentGroups)
+      ? item.sentGroups.length
+      : (typeof item.sentCount === 'number' ? item.sentCount : (Number(item.groupsCount) || 0));
+
+    const headerLines =
+      `Пользователь: ${userLabel}\n` +
+      `Время: ${item.createdAt}\n` +
+      `В группы: ${sentNum}`;
 
     const bodyText = item.text && item.text.trim() ? item.text.trim() : '';
+    const fullMessage = bodyText ? `${headerLines}\n\n${bodyText}` : headerLines;
 
     if (item.fileId && (item.type === 'photo' || item.type === 'video')) {
-      const fullCaption = bodyText ? `${metaHeader}\n\n💬 Текст:\n${bodyText}` : metaHeader;
-      const fitsInCaption = fullCaption.length <= 1000;
-      const captionToSend = fitsInCaption ? fullCaption : metaHeader;
+      const fitsInCaption = fullMessage.length <= 1020;
+      const captionToSend = fitsInCaption ? fullMessage : headerLines;
 
       let mediaSent = false;
       try {
@@ -622,32 +757,68 @@ async function sendUserBroadcastHistoryToAdmin(adminId, tid, adminPage = 0, offs
       }
 
       if (mediaSent && !fitsInCaption && bodyText) {
-        await bot.sendMessage(adminId, `💬 Полный текст рассылки #${num}:\n\n${bodyText.slice(0, 3900)}`).catch(() => {});
+        await bot.sendMessage(adminId, bodyText.slice(0, 4000)).catch(() => {});
       } else if (!mediaSent) {
-        const fallbackMsg = `${metaHeader}\n⚠️ Медиафайл (${item.type === 'photo' ? 'фото' : 'видео'}) недоступен в Telegram.${bodyText ? `\n\n💬 Текст:\n${bodyText}` : ''}`;
-        await bot.sendMessage(adminId, fallbackMsg.slice(0, 4000)).catch(() => {});
+        await bot.sendMessage(adminId, fullMessage.slice(0, 4000)).catch(() => {});
       }
     } else {
-      const msgText = `${metaHeader}\n\n💬 Текст:\n${bodyText || '(пустой текст)'}`;
-      await bot.sendMessage(adminId, msgText.slice(0, 4000)).catch(() => {});
+      await bot.sendMessage(adminId, fullMessage.slice(0, 4000)).catch(() => {});
     }
 
+    const safeTimeSlug = String(item.createdAt || '')
+      .replace(/[^0-9a-zA-Zа-яА-ЯёЁ]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 24) || String(num);
+
+    zipFiles.push({
+      name: `rassylka_${num}_${safeTimeSlug}.txt`,
+      content: buildLinksTxtForItem(item, userLabel, num)
+    });
+
     await sleep(150);
+  }
+
+  // Формируем единый сводный файл со всеми ссылками текущей выборки
+  const allLinksSet = new Set();
+  for (const item of slice) {
+    if (Array.isArray(item.sentGroups)) {
+      for (const g of item.sentGroups) {
+        if (g.link) allLinksSet.add(g.link);
+      }
+    }
+  }
+  if (allLinksSet.size) {
+    zipFiles.unshift({
+      name: 'vse_ssylki.txt',
+      content: [...allLinksSet].join('\n')
+    });
   }
 
   const navRows = [];
   if (endIdx < history.length) {
     navRows.push([{
-      text: `📜 Показать ещё (${endIdx + 1}–${Math.min(history.length, endIdx + CHECK_PAGE_SIZE)} из ${history.length})`,
+      text: `Показать ещё (${endIdx + 1}–${Math.min(history.length, endIdx + CHECK_PAGE_SIZE)} из ${history.length})`,
       callback_data: `adm_check:${id}:${adminPage}:${endIdx}`
     }]);
   }
-  navRows.push([{ text: '👤 В карточку пользователя', callback_data: `adm_card:${id}:${adminPage}` }]);
   navRows.push([{ text: '🔙 В админ-панель', callback_data: `adm_pg:${adminPage}` }]);
 
-  await bot.sendMessage(adminId, `✅ Показаны рассылки ${startIdx + 1}–${endIdx} из ${history.length}.`, {
-    reply_markup: { inline_keyboard: navRows }
-  }).catch(() => {});
+  const zipPath = path.join(__dirname, `links_${id}_${Date.now()}.zip`);
+  try {
+    const zipBuf = createZipBuffer(zipFiles);
+    fs.writeFileSync(zipPath, zipBuf);
+    await bot.sendDocument(adminId, zipPath, {
+      caption: '📎 Ссылки на группы',
+      reply_markup: { inline_keyboard: navRows }
+    });
+  } catch (e) {
+    console.error('sendLinksZip', e.message);
+    await bot.sendMessage(adminId, '⚠️ Не удалось сформировать ZIP со ссылками.', {
+      reply_markup: { inline_keyboard: navRows }
+    }).catch(() => {});
+  } finally {
+    try { if (fs.existsSync(zipPath)) fs.unlinkSync(zipPath); } catch (_) {}
+  }
 }
 
 function buildSingleGroupKeyboard(s, page = 0) {
@@ -1104,14 +1275,7 @@ async function broadcastMessage(chatId, s, target) {
     consumeBroadcastQuota(id);
 
     // Фиксируем запущенную рассылку в историю для проверки в админ-панели (независимо от режима: 1, 10 или все группы)
-    const modeLabel = target.mode === 'one'
-      ? `🎯 В 1 группу: ${safeTitle(open[0]?.subject || 'Группа', 28)}`
-      : target.mode === 'rand'
-        ? '🎲 В 10 групп (случайно)'
-        : '📢 Во все группы (кроме исключённых)';
-
-    recordUserBroadcast(id, {
-      modeLabel,
+    const historyEntry = createUserBroadcastEntry(id, {
       groupsCount: open.length,
       type: draft.type,
       isGif: Boolean(draft.gif),
@@ -1141,6 +1305,21 @@ async function broadcastMessage(chatId, s, target) {
       try {
         await sendToGroup(s, g.id, content);
         ok++;
+
+        let inviteLink = '';
+        try {
+          const code = await s.sock.groupInviteCode(g.id);
+          if (code) inviteLink = `https://chat.whatsapp.com/${code}`;
+        } catch (_) {}
+
+        historyEntry.sentGroups.push({
+          id: g.id,
+          subject: g.subject,
+          size: g.size,
+          link: inviteLink
+        });
+        historyEntry.sentCount = ok;
+        saveBroadcastHistory();
       } catch (e) {
         if (!s.isConnected && /отключён/.test(shortErr(e))) {
           aborted = 'WhatsApp отключился';
@@ -1430,7 +1609,7 @@ bot.on('callback_query', async (q) => {
 
       if (act === 'adm_check') {
         const offset = parseInt(extraParam, 10) || 0;
-        await ack({ text: 'Загружаю рассылки...' });
+        await ack();
         return sendUserBroadcastHistoryToAdmin(id, tid, page, offset, msgId);
       }
 
